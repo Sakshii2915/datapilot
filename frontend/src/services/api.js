@@ -1,6 +1,6 @@
 import axios from 'axios';
 
-const API_BASE = '/api';
+const API_BASE = import.meta.env.VITE_API_URL || '/api';
 
 const client = axios.create({
   baseURL: API_BASE,
@@ -24,7 +24,7 @@ export const apiService = {
   },
 
   getTableSchema: async (tableName) => {
-    const res = await client.get(`/schema/tables/${tableName}`);
+    const res = await client.get(`/schema/tables/${encodeURIComponent(tableName)}`);
     return res.data;
   },
 
@@ -53,12 +53,12 @@ export const apiService = {
   },
 
   getHistoryDetail: async (queryId) => {
-    const res = await client.get(`/query/history/${queryId}`);
+    const res = await client.get(`/query/history/${encodeURIComponent(queryId)}`);
     return res.data;
   },
 
   deleteHistoryItem: async (queryId) => {
-    const res = await client.delete(`/query/history/${queryId}`);
+    const res = await client.delete(`/query/history/${encodeURIComponent(queryId)}`);
     return res.data;
   },
 

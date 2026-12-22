@@ -64,7 +64,7 @@ class SQLGenerationPipeline:
             self._save_history(db_session, result)
             return result
 
-        raw_sql = llm_gen.get("sql", "")
+        raw_sql = llm_gen.get("sql") or ""
         sql_explanation = llm_gen.get("explanation", "")
         current_sql = raw_sql
         correction_attempts = 0
@@ -90,7 +90,8 @@ class SQLGenerationPipeline:
                     error_message=validation_result.error or "Validation failed",
                     attempt_number=correction_attempts
                 )
-                current_sql = correction_resp.get("sql", current_sql)
+                is_mock = is_mock or bool(correction_resp.get("is_mock", False))
+                current_sql = correction_resp.get("sql") or current_sql
                 continue
 
             # SQL passed validation! Now execute safely
@@ -119,7 +120,8 @@ class SQLGenerationPipeline:
                 error_message=db_error,
                 attempt_number=correction_attempts
             )
-            current_sql = correction_resp.get("sql", current_sql)
+            is_mock = is_mock or bool(correction_resp.get("is_mock", False))
+            current_sql = correction_resp.get("sql") or current_sql
 
         # Evaluate final outcome
         if validation_result and not validation_result.is_valid:

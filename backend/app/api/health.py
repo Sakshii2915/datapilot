@@ -1,35 +1,50 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response, status
 from sqlalchemy import text
 from sqlalchemy.orm import Session
-from backend.app.database.connection import get_db, primary_engine
+from backend.app.database.connection import get_db, primary_engine, readonly_engine
 from backend.app.core.config import settings
+from backend.app.core.logging import logger
 
 router = APIRouter(tags=["Health"])
 
+
 @router.get("/health")
-def health_check(db: Session = Depends(get_db)):
-    """Health check endpoint verifying system, database, and LLM configuration."""
-    db_connected = False
-    db_type = "unknown"
+def health_check(response: Response, db: Session = Depends(get_db)):
+    """Readiness probe verifying primary and read-only DB connectivity."""
+    primary_ok = False
+    readonly_ok = False
+    db_type = "SQLite" if "sqlite" in str(primary_engine.url).lower() else "PostgreSQL"
+
     try:
-        url_str = str(primary_engine.url).lower()
-        if "sqlite" in url_str:
-            db_type = "SQLite"
-            db.execute(text("SELECT 1")).scalar()
-        else:
-            db_type = "PostgreSQL"
-            db.execute(text("SELECT 1")).scalar()
-        db_connected = True
+        db.execute(text("SELECT 1")).scalar()
+        primary_ok = True
     except Exception as e:
-        db_connected = False
-        db_type = f"Error: {str(e)[:50]}"
+        logger.error(f"Primary DB health check failed: {e}")
+
+    try:
+        with readonly_engine.connect() as conn:
+            conn.execute(text("SELECT 1")).scalar()
+        readonly_ok = True
+    except Exception as e:
+        logger.error(f"Read-only DB health check failed: {e}")
+
+    all_ok = primary_ok and readonly_ok
+    if not all_ok:
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
 
     return {
-        "status": "healthy" if db_connected else "degraded",
-        "database": "connected" if db_connected else "disconnected",
+        "status": "healthy" if all_ok else "unhealthy",
+        "database": "connected" if primary_ok else "disconnected",
+        "readonly_database": "connected" if readonly_ok else "disconnected",
         "database_type": db_type,
         "openai_configured": bool(settings.OPENAI_API_KEY and not settings.is_mock_llm),
-        "llm_mode": "Mock Engine" if settings.is_mock_llm else f"Live OpenAI ({settings.OPENAI_MODEL})",
+        "llm_mode": "mock" if settings.is_mock_llm else "live",
         "version": settings.VERSION,
-        "environment": settings.ENVIRONMENT
+        "environment": settings.ENVIRONMENT,
     }
+
+
+@router.get("/live")
+def liveness_check():
+    """Lightweight liveness probe."""
+    return {"status": "alive", "version": settings.VERSION}

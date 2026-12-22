@@ -1,20 +1,13 @@
 import re
-from typing import List, Set, Optional, Tuple
+from typing import Set, Optional
 import sqlglot
-from sqlglot import exp, parse_one, errors
+from sqlglot import exp, errors
 from backend.app.schemas.query import ValidationResult
+from backend.app.services.schema_service import ALLOWED_TABLES, INTERNAL_SYSTEM_TABLES
 from backend.app.core.config import settings
-from backend.app.core.logging import logger
 
-# Permitted analytics business tables
-PERMITTED_TABLES: Set[str] = {
-    "categories",
-    "products",
-    "customers",
-    "orders",
-    "order_items",
-    "payments"
-}
+# Single source of truth reused from schema_service
+PERMITTED_TABLES: Set[str] = ALLOWED_TABLES
 
 # Strictly forbidden AST expression classes
 FORBIDDEN_AST_NODES = (
@@ -31,9 +24,14 @@ FORBIDDEN_AST_NODES = (
     exp.Rollback,
     exp.Grant,
     exp.Revoke,
+    exp.Into,
+    exp.Lock,
+    exp.Pragma,
+    exp.Attach,
+    exp.Copy,
 )
 
-FORBIDDEN_KEYWORDS = {
+FORBIDDEN_IDENTIFIERS = {
     "pg_catalog",
     "information_schema",
     "sqlite_master",
@@ -42,149 +40,217 @@ FORBIDDEN_KEYWORDS = {
     "pg_tables",
     "pg_stat",
     "pg_user",
+    "pg_roles",
+    "pg_shadow",
+    "pg_database",
     "current_user",
     "session_user",
-    "version()",
-    "pg_sleep",
+    "query_history",
 }
 
+FORBIDDEN_FUNCTIONS = {
+    "pg_sleep",
+    "pg_read_file",
+    "pg_read_binary_file",
+    "pg_ls_dir",
+    "pg_stat_file",
+    "pg_terminate_backend",
+    "pg_cancel_backend",
+    "pg_reload_conf",
+    "pg_advisory_lock",
+    "pg_advisory_xact_lock",
+    "pg_backend_pid",
+    "has_table_privilege",
+    "lo_import",
+    "lo_export",
+    "dblink",
+    "dblink_exec",
+    "dblink_connect",
+    "set_config",
+    "current_setting",
+    "query_to_xml",
+    "inet_server_addr",
+    "current_database",
+    "current_schemas",
+    "version",
+    "generate_series",
+    "repeat",
+}
+
+
 class SQLValidator:
-    def __init__(self, permitted_tables: Optional[Set[str]] = None, max_limit: int = 100, dialect: Optional[str] = None):
-        self.permitted_tables = permitted_tables or PERMITTED_TABLES
+    def __init__(
+        self,
+        permitted_tables: Optional[Set[str]] = None,
+        max_limit: int = 100,
+        dialect: Optional[str] = None,
+    ):
+        self.permitted_tables = {t.lower() for t in (permitted_tables or PERMITTED_TABLES)}
         self.max_limit = max_limit or settings.MAX_RESULT_ROWS
-        self.dialect = dialect or ("sqlite" if "sqlite" in settings.DATABASE_URL.lower() else "postgres")
+        ro_url = ""
+        try:
+            ro_url = settings.effective_readonly_db_url
+        except Exception:
+            ro_url = settings.DATABASE_URL
+        self.dialect = dialect or ("sqlite" if "sqlite" in ro_url.lower() else "postgres")
 
     def validate_and_sanitize(self, sql_query: str) -> ValidationResult:
-        """
-        Performs comprehensive AST-based SQL security validation using SQLGlot.
-        Returns ValidationResult with is_valid, sanitized SQL, and tables accessed.
-        """
-        if not sql_query or not sql_query.strip():
+        """Performs strict AST-based SQL security validation using SQLGlot."""
+        if not sql_query or not isinstance(sql_query, str) or not sql_query.strip():
             return ValidationResult(is_valid=False, error="Empty SQL query provided.")
 
         raw_sql = sql_query.strip()
-        # Clean markdown codeblocks if accidentally included
         if raw_sql.startswith("```"):
             lines = raw_sql.splitlines()
-            if lines[0].startswith("```"):
+            if lines and lines[0].startswith("```"):
                 lines = lines[1:]
             if lines and lines[-1].startswith("```"):
                 lines = lines[:-1]
             raw_sql = "\n".join(lines).strip()
 
-        # Step 1: Detect multiple statements
-        # SQLGlot parse returns a list of AST expressions
+        # Step 1: Parse strictly with target dialect (no generic fallback mismatch)
         try:
-            parsed_expressions = sqlglot.parse(raw_sql, read="postgres")
+            parsed_expressions = sqlglot.parse(raw_sql, read=self.dialect)
         except errors.ParseError as e:
-            # Fallback parse check with generic dialect
-            try:
-                parsed_expressions = sqlglot.parse(raw_sql)
-            except Exception as e2:
-                return ValidationResult(
-                    is_valid=False,
-                    error=f"SQL syntax error: Unable to parse query AST ({str(e2)})"
-                )
+            return ValidationResult(
+                is_valid=False,
+                error=f"SQL syntax error: Unable to parse query AST ({str(e)})",
+            )
 
-        # Filter out empty statements
         parsed_expressions = [e for e in parsed_expressions if e is not None]
-
         if not parsed_expressions:
             return ValidationResult(is_valid=False, error="No executable SQL statements found.")
-
         if len(parsed_expressions) > 1:
             return ValidationResult(
                 is_valid=False,
-                error="Security rejection: Multiple SQL statements are strictly prohibited."
+                error="Security rejection: Multiple SQL statements are strictly prohibited.",
             )
 
         root_expr = parsed_expressions[0]
 
-        # Step 2: Validate root statement is a SELECT query (or UNION of SELECTs)
+        # Step 2: Only allow SELECT / UNION / INTERSECT / EXCEPT roots
         if not isinstance(root_expr, (exp.Select, exp.Union)):
             return ValidationResult(
                 is_valid=False,
-                error=f"Security rejection: Only read-only SELECT queries are permitted (received {root_expr.__class__.__name__})."
+                error=(
+                    "Security rejection: Only read-only SELECT queries are permitted "
+                    f"(received {root_expr.__class__.__name__})."
+                ),
             )
 
-        # Step 3: Check for forbidden AST node types anywhere in the expression tree
+        # Step 3: Block forbidden AST nodes anywhere in the tree
         for node in root_expr.walk():
             if isinstance(node, FORBIDDEN_AST_NODES):
                 return ValidationResult(
                     is_valid=False,
-                    error=f"Security rejection: Data-modifying statement '{node.__class__.__name__}' is prohibited."
+                    error=f"Security rejection: Restricted construct '{node.__class__.__name__}' is prohibited.",
                 )
 
-        # Step 4: Check for forbidden system catalogs, functions, or schema access
-        sql_lower = root_expr.sql().lower()
-        for forbidden in FORBIDDEN_KEYWORDS:
-            if forbidden in sql_lower:
+            # Block dangerous functions via AST inspection (Anonymous and typed Func nodes)
+            if isinstance(node, exp.Anonymous):
+                fn_name = (node.name or "").lower()
+                if fn_name in FORBIDDEN_FUNCTIONS or fn_name.startswith("pg_"):
+                    return ValidationResult(
+                        is_valid=False,
+                        error=f"Security rejection: Restricted function '{fn_name}' is prohibited.",
+                    )
+            elif isinstance(node, exp.Func):
+                fn_sql_name = node.sql_name().lower() if hasattr(node, "sql_name") else ""
+                if fn_sql_name in FORBIDDEN_FUNCTIONS or fn_sql_name.startswith("pg_"):
+                    return ValidationResult(
+                        is_valid=False,
+                        error=f"Security rejection: Restricted function '{fn_sql_name}' is prohibited.",
+                    )
+
+        # Step 4: Word-boundary check for restricted system catalogs, internal tables & functions
+        sql_lower = root_expr.sql(dialect=self.dialect).lower()
+        for forbidden in FORBIDDEN_IDENTIFIERS:
+            if re.search(rf"\b{re.escape(forbidden)}\b", sql_lower):
                 return ValidationResult(
                     is_valid=False,
-                    error=f"Security rejection: Access to system catalog or restricted construct '{forbidden}' is prohibited."
+                    error=(
+                        "Security rejection: Access to system catalog or restricted construct "
+                        f"'{forbidden}' is prohibited."
+                    ),
+                )
+        for fn in FORBIDDEN_FUNCTIONS:
+            if re.search(rf"\b{re.escape(fn)}\s*\(", sql_lower):
+                return ValidationResult(
+                    is_valid=False,
+                    error=f"Security rejection: Restricted function '{fn}' is prohibited.",
                 )
 
-        # Step 5: Validate accessed tables against permitted business tables
-        # Collect CTE aliases defined in the query (they are valid local tables)
+        # Step 5: Collect CTE aliases & reject any alias shadowing internal/unauthorized tables
         cte_aliases: Set[str] = set()
         for with_node in root_expr.find_all(exp.With):
             for cte in with_node.expressions:
                 if isinstance(cte, exp.CTE) and cte.alias:
-                    cte_aliases.add(cte.alias.lower())
+                    alias = cte.alias.lower()
+                    if alias in INTERNAL_SYSTEM_TABLES or alias in FORBIDDEN_IDENTIFIERS:
+                        return ValidationResult(
+                            is_valid=False,
+                            error=f"Security rejection: CTE alias '{alias}' is prohibited.",
+                        )
+                    cte_aliases.add(alias)
 
+        # Validate every referenced table strictly
         tables_accessed: Set[str] = set()
         for table_node in root_expr.find_all(exp.Table):
-            t_name = table_node.name.lower()
+            t_name = (table_node.name or "").lower()
+            t_db = (table_node.db or "").lower()
+            t_catalog = (table_node.catalog or "").lower()
+
             if not t_name:
                 continue
 
-            # Skip CTE aliases
-            if t_name in cte_aliases:
-                continue
-
-            # Check schema qualification
-            if table_node.db and table_node.db.lower() not in ("public", ""):
+            if t_catalog:
                 return ValidationResult(
                     is_valid=False,
-                    error=f"Security rejection: Unauthorized schema '{table_node.db}' access."
+                    error=f"Security rejection: Unauthorized catalog '{table_node.catalog}' access.",
                 )
+
+            if t_db and t_db not in ("public", ""):
+                return ValidationResult(
+                    is_valid=False,
+                    error=f"Security rejection: Unauthorized schema '{table_node.db}' access.",
+                )
+
+            # Only treat an UNQUALIFIED reference as a CTE alias (never skip public.<cte_name>)
+            if not t_db and t_name in cte_aliases:
+                continue
 
             if t_name not in self.permitted_tables:
                 return ValidationResult(
                     is_valid=False,
-                    error=f"Security rejection: Access to unauthorized table '{t_name}' is forbidden."
+                    error=f"Security rejection: Access to unauthorized table '{t_name}' is forbidden.",
                 )
 
             tables_accessed.add(t_name)
 
-        if not tables_accessed and not cte_aliases:
-            # Query didn't access any valid table
+        if not tables_accessed:
             return ValidationResult(
                 is_valid=False,
-                error="Security rejection: Query does not reference any authorized tables."
+                error="Security rejection: Query does not reference any authorized tables.",
             )
 
-        # Step 6: Enforce query execution limits (LIMIT clause)
+        # Step 6: Enforce LIMIT strictly on the ROOT statement (never trust subquery LIMIT)
         sanitized_expr = root_expr.copy()
-        existing_limit = sanitized_expr.find(exp.Limit)
+        root_limit = sanitized_expr.args.get("limit")
 
-        if existing_limit:
-            # If user provided LIMIT, clamp it to maximum allowed
+        if isinstance(root_limit, exp.Limit) and root_limit.expression is not None:
             try:
-                limit_val = int(existing_limit.expression.sql())
-                if limit_val > self.max_limit:
-                    existing_limit.set("expression", exp.Literal.number(self.max_limit))
+                limit_val = int(root_limit.expression.sql())
+                if limit_val <= 0 or limit_val > self.max_limit:
+                    root_limit.set("expression", exp.Literal.number(self.max_limit))
             except Exception:
-                existing_limit.set("expression", exp.Literal.number(self.max_limit))
+                root_limit.set("expression", exp.Literal.number(self.max_limit))
         else:
-            # Inject LIMIT clause
             sanitized_expr = sanitized_expr.limit(self.max_limit)
 
-        # Generate clean dialect-compatible SQL (PostgreSQL or SQLite)
         sanitized_sql = sanitized_expr.sql(dialect=self.dialect)
 
         return ValidationResult(
             is_valid=True,
             sanitized_sql=sanitized_sql,
-            tables_accessed=sorted(list(tables_accessed))
+            tables_accessed=sorted(list(tables_accessed)),
         )

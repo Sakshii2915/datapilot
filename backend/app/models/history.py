@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from sqlalchemy import Column, String, Float, Integer, Text, DateTime
 from backend.app.models.ecommerce import Base
 
@@ -16,4 +16,4 @@ class QueryHistory(Base):
     error_message = Column(Text, nullable=True)
     result_columns = Column(Text, nullable=True)  # JSON-encoded list of column names
     result_preview = Column(Text, nullable=True)  # JSON-encoded list of sample result dicts
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc), nullable=False, index=True)

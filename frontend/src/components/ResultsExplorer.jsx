@@ -76,24 +76,31 @@ export default function ResultsExplorer({ queryResult }) {
   const downloadCSV = () => {
     if (!columns.length || !rawRows.length) return;
 
-    const headers = columns.join(',');
+    const escapeCell = (raw) => {
+      let val = raw === null || raw === undefined ? '' : String(raw);
+      // Neutralize spreadsheet formula injection
+      if (/^[=+\-@\t\r]/.test(val)) {
+        val = `'${val}`;
+      }
+      return `"${val.replace(/"/g, '""')}"`;
+    };
+
+    const headers = columns.map(escapeCell).join(',');
     const rowsCSV = rawRows.map((row) =>
-      columns
-        .map((col) => {
-          const val = row[col] === null || row[col] === undefined ? '' : String(row[col]);
-          return `"${val.replace(/"/g, '""')}"`;
-        })
-        .join(',')
+      columns.map((col) => escapeCell(row[col])).join(',')
     );
 
-    const csvContent = 'data:text/csv;charset=utf-8,' + [headers, ...rowsCSV].join('\n');
-    const encodedUri = encodeURI(csvContent);
+    const blob = new Blob([[headers, ...rowsCSV].join('\n')], {
+      type: 'text/csv;charset=utf-8;',
+    });
+    const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
+    link.setAttribute('href', url);
     link.setAttribute('download', `datapilot_export_${Date.now()}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   if (!queryResult || queryResult.execution_status !== 'success') {

@@ -1,22 +1,20 @@
-version: '3.8'
-
 services:
   db:
     image: postgres:16-alpine
     container_name: datapilot-postgres
-    restart: always
+    restart: unless-stopped
     environment:
-      POSTGRES_DB: datapilot
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres_secure_password
+      POSTGRES_DB: ${POSTGRES_DB:-datapilot}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
-      - ./database/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql
-      - ./database/init_ro_user.sql:/docker-entrypoint-initdb.d/02_init_ro_user.sql
+      - ./database/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+      - ./database/init_ro_user.sql:/docker-entrypoint-initdb.d/02_init_ro_user.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d datapilot"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-datapilot}"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -25,23 +23,33 @@ services:
 
   backend:
     build:
-      context: ./backend
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: backend/Dockerfile
     container_name: datapilot-backend
-    restart: always
+    restart: unless-stopped
     depends_on:
       db:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgresql://postgres:postgres_secure_password@db:5432/datapilot
-      READONLY_DATABASE_URL: postgresql://datapilot_ro:datapilot_ro_pass@db:5432/datapilot
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
+      READONLY_DATABASE_URL: ${READONLY_DATABASE_URL:?Set READONLY_DATABASE_URL in .env}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
-      MAX_RESULT_ROWS: 100
-      QUERY_TIMEOUT_SECONDS: 10
-      MAX_SQL_CORRECTION_ATTEMPTS: 3
+      ALLOW_MOCK_LLM: ${ALLOW_MOCK_LLM:-false}
+      ENVIRONMENT: ${ENVIRONMENT:-production}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+      API_AUTH_TOKEN: ${API_AUTH_TOKEN:-}
+      RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-30}
+      MAX_RESULT_ROWS: ${MAX_RESULT_ROWS:-100}
+      QUERY_TIMEOUT_SECONDS: ${QUERY_TIMEOUT_SECONDS:-10}
+      MAX_SQL_CORRECTION_ATTEMPTS: ${MAX_SQL_CORRECTION_ATTEMPTS:-3}
     ports:
       - "8000:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
     networks:
       - datapilot_net
 
@@ -49,12 +57,15 @@ services:
     build:
       context: ./frontend
       dockerfile: Dockerfile
+      args:
+        VITE_API_URL: ${VITE_API_URL:-/api}
     container_name: datapilot-frontend
-    restart: always
+    restart: unless-stopped
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     ports:
-      - "3000:80"
+      - "3000:8080"
     networks:
       - datapilot_net
 

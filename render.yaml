@@ -1,0 +1,39 @@
+services:
+  - type: web
+    name: datapilot-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: ALLOW_MOCK_LLM
+        value: "false"
+      - key: LOG_LEVEL
+        value: INFO
+      - key: OPENAI_MODEL
+        value: gpt-4o-mini
+      - key: MAX_RESULT_ROWS
+        value: "100"
+      - key: QUERY_TIMEOUT_SECONDS
+        value: "10"
+      - key: MAX_SQL_CORRECTION_ATTEMPTS
+        value: "3"
+      - key: RATE_LIMIT_PER_MINUTE
+        value: "30"
+      - key: DAILY_QUERY_LIMIT
+        value: "200"
+      - key: READ_ONLY_DEMO_MODE
+        value: "true"
+      - key: DATABASE_URL
+        sync: false
+      - key: READONLY_DATABASE_URL
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: API_AUTH_TOKEN
+        sync: false
