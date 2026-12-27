@@ -294,20 +294,29 @@ Copy `.env.example` to `.env`:
 ```powershell
 cp .env.example .env
 ```
-*(Leave `OPENAI_API_KEY=` blank to use the built-in Mock LLM Engine, or add your OpenAI API key).*
+To enable **Groq Mode (Free Tier, Preferred)**, edit `.env` (never commit `.env` to GitHub) and set:
+```env
+LLM_PROVIDER=groq
+GROQ_API_KEY=gsk_your-local-groq-api-key
+GROQ_MODEL=openai/gpt-oss-20b
+GROQ_BASE_URL=https://api.groq.com/openai/v1
+DATABASE_URL=sqlite:///./datapilot.db
+READONLY_DATABASE_URL=sqlite:///./datapilot.db
+```
+*(Or set `LLM_PROVIDER=openai` with `OPENAI_API_KEY`, or leave keys blank / set `LLM_PROVIDER=mock` to run in deterministic **Mock Mode**.)*
 
-#### Step 3: Seed the Database
+#### Step 3: Initialize & Seed the SQLite Database
 Run the deterministic seeder using the pre-configured virtual environment:
 ```powershell
 backend\venv\Scripts\python.exe database\seed.py
 ```
-*Output: Seeds categories, 27 products, 30 customers, 120 orders, 226 order items, and 120 payments.*
+*Output: Seeds categories, 27 products, 30 customers, 120 orders, 226 order items, and 120 payments into `datapilot.db`.*
 
 #### Step 4: Launch Backend
 ```powershell
-backend\venv\Scripts\python.exe -m uvicorn backend.app.main:app --host 0.0.0.0 --port 8000 --reload
+backend\venv\Scripts\python.exe -m uvicorn backend.app.main:app --host 0.0.0.0 --port 8001 --reload
 ```
-*The API is now live at `http://localhost:8000` with Swagger docs at `http://localhost:8000/docs`.*
+*The API is now live at `http://localhost:8001` with Swagger docs at `http://localhost:8001/docs`.*
 
 #### Step 5: Launch Frontend
 Open a new terminal and run:
@@ -315,7 +324,13 @@ Open a new terminal and run:
 cd frontend
 npm run dev
 ```
-*The interactive dashboard will open at `http://localhost:5173`.*
+*The interactive dashboard will open at `http://localhost:5174` (proxying `/api` to `http://127.0.0.1:8001`).*
+
+#### Step 6: Verify Groq / LLM Mode & Run a Text-to-SQL Workflow
+1. Check `http://localhost:8001/api/health`:
+   - Confirm `"database": "connected"` and `"llm_mode": "Groq Mode"` (or `"OpenAI Mode"`, `"Mock Mode"`, or `"Unavailable"` if the key is invalid/missing).
+2. Open `http://localhost:5174`, go to **Query Assistant**, and ask: *"Which five products generated the highest revenue?"*
+3. Inspect the generated SQL (AST-validated by SQLGlot), the returned rows in **Results Explorer**, the chart in **Visual Analytics**, and the grounded natural-language summary.
 
 ---
 

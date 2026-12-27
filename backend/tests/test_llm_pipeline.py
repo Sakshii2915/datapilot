@@ -11,7 +11,7 @@ def pipeline(test_engine):
     schema_service = SchemaService(engine=test_engine)
     sql_validator = SQLValidator(max_limit=100)
     query_executor = QueryExecutor(readonly_engine=test_engine)
-    llm_service = LLMService()
+    llm_service = LLMService(provider="mock")
     result_explainer = ResultExplainer(llm_service=llm_service)
 
     return SQLGenerationPipeline(

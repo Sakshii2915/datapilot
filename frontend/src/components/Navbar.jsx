@@ -2,8 +2,10 @@ import React from 'react';
 import { Database, ShieldCheck, Cpu, RefreshCw, Terminal } from 'lucide-react';
 
 export default function Navbar({ health, onRefreshSchema, isRefreshing }) {
-  const isHealthy = health?.status === 'healthy';
-  const isMock = health?.llm_mode?.includes('Mock');
+  const isDbConnected = health?.database === 'connected';
+  const llmMode = health?.llm_mode || 'Checking...';
+  const isMock = llmMode.toLowerCase().includes('mock');
+  const isUnavailable = llmMode.toLowerCase().includes('unavailable');
 
   return (
     <header className="h-16 border-b border-slate-800 bg-slate-950/70 backdrop-blur-md px-6 flex items-center justify-between sticky top-0 z-40">
@@ -31,7 +33,7 @@ export default function Navbar({ health, onRefreshSchema, isRefreshing }) {
       <div className="flex items-center space-x-3">
         {/* Database Status */}
         <div className="flex items-center space-x-1.5 px-3 py-1 rounded-full bg-slate-900 border border-slate-800 text-xs">
-          <span className={`w-2 h-2 rounded-full ${isHealthy ? 'bg-emerald-400 animate-pulse' : 'bg-rose-400'}`} />
+          <span className={`w-2 h-2 rounded-full ${isDbConnected ? 'bg-emerald-400 animate-pulse' : 'bg-rose-400'}`} />
           <span className="text-slate-300 font-medium">{health?.database_type || 'Database'}</span>
         </div>
 
@@ -42,13 +44,22 @@ export default function Navbar({ health, onRefreshSchema, isRefreshing }) {
         </div>
 
         {/* LLM Mode */}
-        <div className={`hidden sm:flex items-center space-x-1.5 px-3 py-1 rounded-full text-xs border ${
-          isMock 
-            ? 'bg-amber-500/10 border-amber-500/20 text-amber-300' 
-            : 'bg-indigo-500/10 border-indigo-500/20 text-indigo-300'
-        }`}>
+        <div
+          title={health?.llm_error || llmMode}
+          className={`hidden sm:flex items-center space-x-1.5 px-3 py-1 rounded-full text-xs border ${
+            isUnavailable
+              ? 'bg-rose-500/10 border-rose-500/20 text-rose-300'
+              : isMock
+              ? 'bg-amber-500/10 border-amber-500/20 text-amber-300'
+              : 'bg-indigo-500/10 border-indigo-500/20 text-indigo-300'
+          }`}
+        >
           <Cpu className="w-3.5 h-3.5" />
-          <span>{health?.llm_mode || 'LLM Engine'}</span>
+          <span>
+            {(llmMode === 'Groq Mode' || llmMode === 'OpenAI Mode') && health?.llm_model
+              ? `${llmMode} (${health.llm_model})`
+              : llmMode}
+          </span>
         </div>
 
         {/* Refresh Schema Button */}

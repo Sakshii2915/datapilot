@@ -2,6 +2,9 @@ from typing import List, Union
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+MOCK_KEY_SENTINELS = {"mock", "none", "", "test"}
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -16,9 +19,22 @@ class Settings(BaseSettings):
     API_V1_STR: str = "/api"
     ENVIRONMENT: str = "development"
 
-    # OpenAI Configuration
+    # LLM Provider Configuration ("auto", "groq", "openai", "mock")
+    # "auto" prefers Groq if GROQ_API_KEY is configured, then OpenAI, then Mock Mode.
+    LLM_PROVIDER: str = "auto"
+    LLM_TIMEOUT_SECONDS: float = 30.0
+    LLM_MAX_RETRIES: int = 1
+
+    # Groq Free-Tier Configuration (OpenAI-compatible endpoint)
+    GROQ_API_KEY: str = ""
+    GROQ_MODEL: str = "openai/gpt-oss-20b"
+    GROQ_BASE_URL: str = "https://api.groq.com/openai/v1"
+
+    # Optional OpenAI Configuration
     OPENAI_API_KEY: str = ""
     OPENAI_MODEL: str = "gpt-4o-mini"
+    OPENAI_TIMEOUT_SECONDS: float = 30.0
+    OPENAI_MAX_RETRIES: int = 1
 
     # Database Configuration
     DATABASE_URL: str = "sqlite:///./datapilot.db"
@@ -41,10 +57,39 @@ class Settings(BaseSettings):
             return list(v)
         return ["*"]
 
+    @staticmethod
+    def _has_real_key(val: str) -> bool:
+        return bool(val and val.strip().lower() not in MOCK_KEY_SENTINELS)
+
+    @property
+    def has_groq_key(self) -> bool:
+        return self._has_real_key(self.GROQ_API_KEY)
+
+    @property
+    def has_openai_key(self) -> bool:
+        return self._has_real_key(self.OPENAI_API_KEY)
+
+    @property
+    def resolved_llm_provider(self) -> str:
+        """
+        Resolves the active LLM provider ('groq', 'openai', or 'mock').
+        If LLM_PROVIDER is explicitly set to 'groq' or 'openai', returns that provider
+        even if its key is missing (so it reports Unavailable instead of falling back to Mock).
+        """
+        configured = (self.LLM_PROVIDER or "auto").strip().lower()
+        if configured in ("groq", "openai", "mock"):
+            return configured
+        # "auto": prefer Groq, then OpenAI, then Mock
+        if self.has_groq_key:
+            return "groq"
+        if self.has_openai_key:
+            return "openai"
+        return "mock"
+
     @property
     def is_mock_llm(self) -> bool:
         """Determines if the LLM engine should operate in documented mock mode."""
-        return not self.OPENAI_API_KEY or self.OPENAI_API_KEY.strip().lower() in ("mock", "none", "", "test")
+        return self.resolved_llm_provider == "mock"
 
     @property
     def effective_readonly_db_url(self) -> str:
@@ -52,5 +97,6 @@ class Settings(BaseSettings):
         if self.READONLY_DATABASE_URL and self.READONLY_DATABASE_URL.strip():
             return self.READONLY_DATABASE_URL.strip()
         return self.DATABASE_URL
+
 
 settings = Settings()

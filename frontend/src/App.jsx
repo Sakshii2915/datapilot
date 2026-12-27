@@ -127,6 +127,7 @@ export default function App() {
               onSelectPrompt={handleSubmitQuery}
               onNavigateTab={setActiveTab}
               history={history}
+              schema={schema}
             />
           )}
 
@@ -136,6 +137,7 @@ export default function App() {
               isLoading={isLoading}
               onSubmitQuery={handleSubmitQuery}
               onNavigateTab={setActiveTab}
+              health={health}
             />
           )}
 

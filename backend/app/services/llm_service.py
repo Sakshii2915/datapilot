@@ -1,7 +1,14 @@
 import json
 import re
 from typing import Dict, Any, Optional, List
-from openai import OpenAI
+from openai import (
+    OpenAI,
+    AuthenticationError,
+    RateLimitError,
+    APITimeoutError,
+    APIConnectionError,
+    APIError,
+)
 from backend.app.core.config import settings
 from backend.app.core.logging import logger
 from backend.app.prompts.sql_generation import (
@@ -17,51 +24,178 @@ from backend.app.prompts.result_explanation import (
     build_result_explanation_user_prompt
 )
 
-class LLMService:
-    def __init__(self):
-        self.api_key = settings.OPENAI_API_KEY
-        self.model = settings.OPENAI_MODEL
-        self.is_mock = settings.is_mock_llm
-        self.client: Optional[OpenAI] = None
 
-        if not self.is_mock:
-            try:
-                self.client = OpenAI(api_key=self.api_key)
-                logger.info(f"OpenAI client initialized with model: {self.model}")
-            except Exception as e:
-                logger.warning(f"Failed to initialize OpenAI client ({e}). Falling back to Mock Mode.")
-                self.is_mock = True
+class LLMServiceError(Exception):
+    """Structured exception for LLM provider failures (never silently falls back to mock)."""
+
+    def __init__(self, error_type: str, message: str, status_code: Optional[int] = None):
+        self.error_type = error_type
+        self.message = message
+        self.status_code = status_code
+        super().__init__(message)
+
+
+class LLMService:
+    def __init__(self, client: Optional[OpenAI] = None, provider: Optional[str] = None):
+        self.provider = (provider or settings.resolved_llm_provider).lower()
+        self.is_mock = self.provider == "mock"
+        self.timeout_seconds = settings.LLM_TIMEOUT_SECONDS or settings.OPENAI_TIMEOUT_SECONDS
+        self.max_retries = settings.LLM_MAX_RETRIES if settings.LLM_MAX_RETRIES is not None else settings.OPENAI_MAX_RETRIES
+        self.client: Optional[OpenAI] = client
+        self.init_error: Optional[str] = None
+
+        if self.provider == "groq":
+            self.api_key = settings.GROQ_API_KEY
+            self.model = settings.GROQ_MODEL
+            self.base_url: Optional[str] = settings.GROQ_BASE_URL
+            self.provider_label = "Groq"
+            self.has_key = settings.has_groq_key
+        elif self.provider == "openai":
+            self.api_key = settings.OPENAI_API_KEY
+            self.model = settings.OPENAI_MODEL
+            self.base_url = None
+            self.provider_label = "OpenAI"
+            self.has_key = settings.has_openai_key
+        else:
+            self.api_key = ""
+            self.model = "mock-engine"
+            self.base_url = None
+            self.provider_label = "Mock"
+            self.has_key = False
+
+        if not self.is_mock and self.client is None:
+            if not self.has_key:
+                key_name = "GROQ_API_KEY" if self.provider == "groq" else "OPENAI_API_KEY"
+                self.init_error = f"{self.provider_label} selected, but {key_name} is not configured."
+                logger.warning(self.init_error)
+            else:
+                try:
+                    client_kwargs: Dict[str, Any] = {
+                        "api_key": self.api_key,
+                        "timeout": self.timeout_seconds,
+                        "max_retries": self.max_retries,
+                    }
+                    if self.base_url:
+                        client_kwargs["base_url"] = self.base_url
+                    self.client = OpenAI(**client_kwargs)
+                    logger.info(f"{self.provider_label} client initialized with model: {self.model}")
+                except Exception as e:
+                    self.init_error = self._sanitize_exception(e)
+                    logger.error(f"Failed to initialize {self.provider_label} client: {self.init_error}")
+                    self.client = None
+
+    def check_health(self) -> Dict[str, Any]:
+        """
+        Reports the actual active LLM provider and mode:
+        - 'Mock Mode' when deterministic mock generation is active
+        - 'Groq Mode' / 'OpenAI Mode' when the provider is configured and operational
+        - 'Unavailable' when a live provider is selected/configured but failing
+        """
+        base_info = {
+            "llm_provider": self.provider,
+            "llm_model": self.model,
+            "groq_configured": settings.has_groq_key,
+            "openai_configured": settings.has_openai_key,
+        }
+
+        if self.is_mock:
+            return {
+                **base_info,
+                "llm_mode": "Mock Mode",
+                "llm_operational": True,
+                "llm_error": None,
+            }
+
+        if not self.client:
+            return {
+                **base_info,
+                "llm_mode": "Unavailable",
+                "llm_operational": False,
+                "llm_error": self.init_error or f"{self.provider_label} client is not initialized.",
+            }
+
+        try:
+            models_resp = self.client.with_options(timeout=5.0, max_retries=0).models.list()
+            available_ids = {m.id for m in getattr(models_resp, "data", []) if getattr(m, "id", None)}
+            if available_ids and self.model not in available_ids:
+                return {
+                    **base_info,
+                    "llm_mode": "Unavailable",
+                    "llm_operational": False,
+                    "llm_error": f"Configured model '{self.model}' is not available on {self.provider_label}.",
+                }
+            return {
+                **base_info,
+                "llm_mode": f"{self.provider_label} Mode",
+                "llm_operational": True,
+                "llm_error": None,
+            }
+        except AuthenticationError as e:
+            err = f"{self.provider_label} authentication failed. Check your API key."
+            logger.warning(f"{self.provider_label} health check auth error: {self._sanitize_exception(e)}")
+            return {
+                **base_info,
+                "llm_mode": "Unavailable",
+                "llm_operational": False,
+                "llm_error": err,
+            }
+        except RateLimitError:
+            return {
+                **base_info,
+                "llm_mode": "Unavailable",
+                "llm_operational": False,
+                "llm_error": f"{self.provider_label} rate limit or quota exceeded.",
+            }
+        except (APITimeoutError, APIConnectionError) as e:
+            logger.warning(f"{self.provider_label} health check connection/timeout error: {self._sanitize_exception(e)}")
+            return {
+                **base_info,
+                "llm_mode": "Unavailable",
+                "llm_operational": False,
+                "llm_error": f"Unable to reach {self.provider_label} API (timeout or network error).",
+            }
+        except APIError as e:
+            err = f"{self.provider_label} API error: {self._sanitize_exception(e)}"
+            logger.warning(f"{self.provider_label} health check API error: {err}")
+            return {
+                **base_info,
+                "llm_mode": "Unavailable",
+                "llm_operational": False,
+                "llm_error": err,
+            }
+        except Exception as e:
+            err = f"{self.provider_label} health check failed: {self._sanitize_exception(e)}"
+            logger.warning(err)
+            return {
+                **base_info,
+                "llm_mode": "Unavailable",
+                "llm_operational": False,
+                "llm_error": err,
+            }
 
     def generate_sql(self, question: str, schema_context: str) -> Dict[str, Any]:
         """
-        Generates PostgreSQL-compatible SQL using OpenAI LLM or Mock Engine.
+        Generates SQL using the active LLM provider (Groq, OpenAI, or Mock Engine).
         Returns dict with keys: 'sql', 'explanation', 'clarification_needed', 'is_mock'.
+        Raises LLMServiceError if a live provider fails (never falls back to mock).
         """
         if self.is_mock:
             return self._mock_sql_generation(question)
 
+        self._ensure_client_ready()
         user_prompt = build_sql_generation_user_prompt(question, schema_context)
 
-        try:
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": SQL_GENERATION_SYSTEM_PROMPT},
-                    {"role": "user", "content": user_prompt}
-                ],
-                response_format={"type": "json_object"},
-                temperature=0.0
-            )
-            raw_text = response.choices[0].message.content
-            parsed = json.loads(raw_text)
-            parsed["is_mock"] = False
-            return parsed
-        except Exception as e:
-            logger.error(f"OpenAI SQL generation failed: {e}. Falling back to mock engine.")
-            mock_res = self._mock_sql_generation(question)
-            mock_res["is_mock"] = True
-            mock_res["explanation"] += f" (Note: OpenAI call failed with '{str(e)[:60]}...', generated via fallback mode)"
-            return mock_res
+        raw_text = self._call_chat_completion(
+            messages=[
+                {"role": "system", "content": SQL_GENERATION_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            response_format={"type": "json_object"},
+            temperature=0.0,
+        )
+        parsed = self._parse_sql_json_response(raw_text)
+        parsed["is_mock"] = False
+        return parsed
 
     def correct_sql(
         self,
@@ -73,31 +207,27 @@ class LLMService:
     ) -> Dict[str, Any]:
         """
         Invokes LLM to diagnose and correct a failed SQL query.
+        Raises LLMServiceError if a live provider fails.
         """
         if self.is_mock:
             return self._mock_sql_correction(question, failed_sql, error_message)
 
+        self._ensure_client_ready()
         user_prompt = build_sql_correction_user_prompt(
             question, schema_context, failed_sql, error_message, attempt_number
         )
 
-        try:
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": SQL_CORRECTION_SYSTEM_PROMPT},
-                    {"role": "user", "content": user_prompt}
-                ],
-                response_format={"type": "json_object"},
-                temperature=0.0
-            )
-            raw_text = response.choices[0].message.content
-            parsed = json.loads(raw_text)
-            parsed["is_mock"] = False
-            return parsed
-        except Exception as e:
-            logger.error(f"OpenAI SQL correction failed: {e}.")
-            return self._mock_sql_correction(question, failed_sql, error_message)
+        raw_text = self._call_chat_completion(
+            messages=[
+                {"role": "system", "content": SQL_CORRECTION_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            response_format={"type": "json_object"},
+            temperature=0.0,
+        )
+        parsed = self._parse_sql_json_response(raw_text)
+        parsed["is_mock"] = False
+        return parsed
 
     def explain_results(
         self,
@@ -110,37 +240,181 @@ class LLMService:
     ) -> str:
         """
         Generates natural language business explanation grounded in the returned data.
+        Raises LLMServiceError if a live provider fails.
         """
-        if self.is_mock or not self.client:
+        if self.is_mock:
             return self._mock_result_explanation(question, columns, rows, row_count)
 
+        self._ensure_client_ready()
         user_prompt = build_result_explanation_user_prompt(
             question, sql, columns, rows, row_count, execution_time_ms
         )
 
-        try:
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": RESULT_EXPLANATION_SYSTEM_PROMPT},
-                    {"role": "user", "content": user_prompt}
-                ],
-                temperature=0.2
+        raw_text = self._call_chat_completion(
+            messages=[
+                {"role": "system", "content": RESULT_EXPLANATION_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.2,
+        )
+        explanation = raw_text.strip()
+        if not explanation:
+            raise LLMServiceError(
+                "malformed_response",
+                f"{self.provider_label} returned an empty result explanation.",
             )
-            return response.choices[0].message.content.strip()
-        except Exception as e:
-            logger.warning(f"OpenAI result explanation failed: {e}. Using deterministic explainer.")
-            return self._mock_result_explanation(question, columns, rows, row_count)
+        return explanation
 
     # =========================================================================
-    # Mock Engine (Documented Fallback for Testing Without Live API Keys)
+    # Provider Call & Validation Helpers
+    # =========================================================================
+
+    def _ensure_client_ready(self) -> None:
+        if not self.client:
+            raise LLMServiceError(
+                "configuration_error",
+                self.init_error or f"{self.provider_label} client is not initialized.",
+            )
+
+    def _call_chat_completion(
+        self,
+        messages: List[Dict[str, str]],
+        temperature: float = 0.0,
+        response_format: Optional[Dict[str, str]] = None,
+    ) -> str:
+        kwargs: Dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+        }
+        if response_format is not None:
+            kwargs["response_format"] = response_format
+
+        try:
+            response = self.client.chat.completions.create(**kwargs)
+        except AuthenticationError as e:
+            logger.error(f"{self.provider_label} authentication error: {self._sanitize_exception(e)}")
+            raise LLMServiceError(
+                "authentication_error",
+                f"{self.provider_label} authentication failed. Please verify your API key.",
+                status_code=401,
+            ) from e
+        except RateLimitError as e:
+            logger.warning(f"{self.provider_label} rate limit error: {self._sanitize_exception(e)}")
+            raise LLMServiceError(
+                "rate_limit_error",
+                f"{self.provider_label} rate limit or free-tier quota exceeded. Please wait and try again.",
+                status_code=429,
+            ) from e
+        except APITimeoutError as e:
+            logger.warning(f"{self.provider_label} timeout error: {self._sanitize_exception(e)}")
+            raise LLMServiceError(
+                "timeout_error",
+                f"{self.provider_label} request timed out after {self.timeout_seconds}s.",
+                status_code=504,
+            ) from e
+        except APIConnectionError as e:
+            logger.warning(f"{self.provider_label} connection error: {self._sanitize_exception(e)}")
+            raise LLMServiceError(
+                "connection_error",
+                f"Failed to connect to the {self.provider_label} API.",
+                status_code=503,
+            ) from e
+        except APIError as e:
+            msg = self._sanitize_exception(e)
+            logger.error(f"{self.provider_label} API error: {msg}")
+            raise LLMServiceError(
+                "api_error",
+                f"{self.provider_label} API returned an error: {msg}",
+                status_code=getattr(e, "status_code", 502),
+            ) from e
+        except Exception as e:
+            msg = self._sanitize_exception(e)
+            logger.error(f"Unexpected {self.provider_label} error: {msg}")
+            raise LLMServiceError(
+                "api_error",
+                f"Unexpected error communicating with {self.provider_label}: {msg}",
+            ) from e
+
+        if not getattr(response, "choices", None):
+            raise LLMServiceError(
+                "malformed_response",
+                f"{self.provider_label} response contained no choices.",
+            )
+
+        content = getattr(response.choices[0].message, "content", None)
+        if not isinstance(content, str) or not content.strip():
+            raise LLMServiceError(
+                "malformed_response",
+                f"{self.provider_label} response contained empty message content.",
+            )
+        return content
+
+    def _parse_sql_json_response(self, raw_text: str) -> Dict[str, Any]:
+        cleaned = raw_text.strip()
+        if cleaned.startswith("```"):
+            lines = cleaned.splitlines()
+            if lines and lines[0].startswith("```"):
+                lines = lines[1:]
+            if lines and lines[-1].startswith("```"):
+                lines = lines[:-1]
+            cleaned = "\n".join(lines).strip()
+
+        try:
+            parsed = json.loads(cleaned)
+        except json.JSONDecodeError as e:
+            raise LLMServiceError(
+                "malformed_response",
+                f"{self.provider_label} returned invalid JSON: {e.msg}",
+            ) from e
+
+        if not isinstance(parsed, dict):
+            raise LLMServiceError(
+                "malformed_response",
+                f"{self.provider_label} response JSON must be an object.",
+            )
+
+        sql = parsed.get("sql")
+        clarification = parsed.get("clarification_needed")
+        explanation = parsed.get("explanation") or ""
+
+        if sql is not None and not isinstance(sql, str):
+            raise LLMServiceError(
+                "malformed_response",
+                f"{self.provider_label} response field 'sql' must be a string or null.",
+            )
+        if clarification is not None and not isinstance(clarification, str):
+            raise LLMServiceError(
+                "malformed_response",
+                f"{self.provider_label} response field 'clarification_needed' must be a string or null.",
+            )
+        if (sql is None or not sql.strip()) and (clarification is None or not clarification.strip()):
+            raise LLMServiceError(
+                "malformed_response",
+                f"{self.provider_label} response must include either a non-empty 'sql' query or 'clarification_needed'.",
+            )
+
+        return {
+            "sql": sql.strip() if isinstance(sql, str) else None,
+            "explanation": str(explanation),
+            "clarification_needed": clarification.strip() if isinstance(clarification, str) and clarification.strip() else None,
+        }
+
+    def _sanitize_exception(self, exc: Exception) -> str:
+        msg = str(exc)
+        for secret in (self.api_key, settings.GROQ_API_KEY, settings.OPENAI_API_KEY):
+            if secret and secret in msg:
+                msg = msg.replace(secret, "***")
+        return msg[:200]
+
+    # =========================================================================
+    # Mock Engine (Explicit Development / Testing Mode Only)
     # =========================================================================
 
     def _mock_sql_generation(self, question: str) -> Dict[str, Any]:
         """Provides accurate SQL generation for canonical analytics questions."""
         q = question.lower().strip()
 
-        # Check for non-database domain questions
         if any(w in q for w in ["weather", "president", "recipe", "capital of", "who wrote", "sports score"]):
             return {
                 "sql": None,
@@ -149,7 +423,6 @@ class LLMService:
                 "is_mock": True
             }
 
-        # 1. Top 5 products by revenue
         if "top" in q and "product" in q and ("revenue" in q or "sales" in q or "earning" in q):
             return {
                 "sql": (
@@ -169,7 +442,6 @@ class LLMService:
                 "is_mock": True
             }
 
-        # 2. Highest sales / revenue by region
         if "region" in q:
             return {
                 "sql": (
@@ -187,7 +459,6 @@ class LLMService:
                 "is_mock": True
             }
 
-        # 3. Monthly revenue
         if "monthly" in q or ("month" in q and "revenue" in q):
             return {
                 "sql": (
@@ -204,7 +475,6 @@ class LLMService:
                 "is_mock": True
             }
 
-        # 4. Customers with most orders
         if "customer" in q and ("most order" in q or "placed the most" in q or "order count" in q):
             return {
                 "sql": (
@@ -222,7 +492,6 @@ class LLMService:
                 "is_mock": True
             }
 
-        # 5. Top 10 customers by total spending / revenue
         if "customer" in q and ("spending" in q or "spent" in q or "top" in q):
             return {
                 "sql": (
@@ -241,7 +510,6 @@ class LLMService:
                 "is_mock": True
             }
 
-        # 6. Compare sales across product categories
         if "categor" in q:
             return {
                 "sql": (
@@ -261,7 +529,6 @@ class LLMService:
                 "is_mock": True
             }
 
-        # 7. Average order value (AOV)
         if "average order" in q or "aov" in q or ("average" in q and "value" in q):
             return {
                 "sql": (
@@ -277,7 +544,6 @@ class LLMService:
                 "is_mock": True
             }
 
-        # 8. Payment method breakdown
         if "payment" in q:
             return {
                 "sql": (
@@ -294,7 +560,6 @@ class LLMService:
                 "is_mock": True
             }
 
-        # Default fallback query for inventory or general questions
         return {
             "sql": (
                 "SELECT p.product_name, cat.category_name, p.price, p.stock_quantity "
@@ -313,12 +578,10 @@ class LLMService:
         corrected_sql = failed_sql
 
         if "no such column" in error_message.lower() or "column does not exist" in error_message.lower():
-            # Replace invalid references with valid column names
             corrected_sql = re.sub(r"\bcustomers\.id\b", "customers.customer_id", corrected_sql, flags=re.IGNORECASE)
             corrected_sql = re.sub(r"\borders\.id\b", "orders.order_id", corrected_sql, flags=re.IGNORECASE)
             corrected_sql = re.sub(r"\bproducts\.id\b", "products.product_id", corrected_sql, flags=re.IGNORECASE)
         elif "group by" in error_message.lower():
-            # Fix aggregation query
             corrected_sql = "SELECT c.region, ROUND(SUM(o.total_amount), 2) AS total_sales FROM customers c JOIN orders o ON c.customer_id = o.customer_id GROUP BY c.region ORDER BY total_sales DESC"
 
         return {
@@ -334,12 +597,10 @@ class LLMService:
             return "No matching records were found in the database for the given criteria."
 
         first_row = rows[0]
-        # Check if single row aggregate
         if row_count == 1:
             details = ", ".join([f"{k.replace('_', ' ').title()}: {v}" for k, v in first_row.items()])
             return f"The query returned 1 summary record. Key metrics are: {details}."
 
-        # Multi-row list (e.g. Top N products, regions, categories)
         metric_col = None
         label_col = columns[0]
         for col in columns[1:]:

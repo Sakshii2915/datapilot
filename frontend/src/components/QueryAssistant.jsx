@@ -31,7 +31,8 @@ export default function QueryAssistant({
   queryResult, 
   isLoading, 
   onSubmitQuery, 
-  onNavigateTab 
+  onNavigateTab,
+  health
 }) {
   const [inputQuestion, setInputQuestion] = useState('');
   const [copied, setCopied] = useState(false);
@@ -56,12 +57,14 @@ export default function QueryAssistant({
   };
 
   // Pipeline execution stages
+  const isRejected = !isLoading && queryResult?.execution_status === 'rejected';
+  const isError = !isLoading && queryResult?.execution_status === 'error';
   const pipelineStages = [
-    { name: 'Schema Context', done: !isLoading && !!queryResult },
-    { name: 'LLM SQL Generation', done: !isLoading && !!queryResult?.generated_sql },
-    { name: 'SQLGlot AST Security', done: !isLoading && (queryResult?.execution_status === 'success' || queryResult?.execution_status === 'rejected') },
-    { name: 'Read-Only Execution', done: !isLoading && queryResult?.execution_status === 'success' },
-    { name: 'AI Result Explanation', done: !isLoading && !!queryResult?.explanation },
+    { name: 'Schema Context', state: !isLoading && !!queryResult ? 'done' : isLoading ? 'loading' : 'idle' },
+    { name: 'LLM SQL Generation', state: !isLoading && !!queryResult?.generated_sql ? 'done' : isError ? 'failed' : isLoading ? 'loading' : 'idle' },
+    { name: 'SQLGlot AST Security', state: isRejected ? 'failed' : !isLoading && queryResult?.execution_status === 'success' ? 'done' : isLoading ? 'loading' : 'idle' },
+    { name: 'Read-Only Execution', state: !isLoading && queryResult?.execution_status === 'success' ? 'done' : isRejected || isError ? 'failed' : isLoading ? 'loading' : 'idle' },
+    { name: 'AI Result Explanation', state: !isLoading && !!queryResult?.explanation ? 'done' : isLoading ? 'loading' : 'idle' },
   ];
 
   return (
@@ -129,25 +132,53 @@ export default function QueryAssistant({
               <Layers className="w-3.5 h-3.5 text-indigo-400" />
               <span>Multi-Agent GenAI Execution Pipeline</span>
             </span>
-            {queryResult?.is_mock && (
-              <span className="px-2 py-0.5 rounded bg-amber-500/10 border border-amber-500/20 text-amber-300 font-mono text-[11px]">
-                Mock LLM Engine (Fallback Mode)
+            {queryResult ? (
+              queryResult.is_mock ? (
+                <span className="px-2 py-0.5 rounded bg-amber-500/10 border border-amber-500/20 text-amber-300 font-mono text-[11px]">
+                  Mock Mode (Development)
+                </span>
+              ) : (
+                <span className="px-2 py-0.5 rounded bg-indigo-500/10 border border-indigo-500/20 text-indigo-300 font-mono text-[11px]">
+                  {health?.llm_mode === 'Unavailable'
+                    ? 'LLM Provider Unavailable'
+                    : `${health?.llm_mode || 'Live LLM Mode'}${health?.llm_model ? ` (${health.llm_model})` : ''}`}
+                </span>
+              )
+            ) : health?.llm_mode ? (
+              <span className={`px-2 py-0.5 rounded font-mono text-[11px] border ${
+                health.llm_mode === 'Mock Mode'
+                  ? 'bg-amber-500/10 border-amber-500/20 text-amber-300'
+                  : health.llm_mode === 'Unavailable'
+                  ? 'bg-rose-500/10 border-rose-500/20 text-rose-300'
+                  : 'bg-indigo-500/10 border-indigo-500/20 text-indigo-300'
+              }`}>
+                {health.llm_mode}{health.llm_model && health.llm_mode !== 'Mock Mode' && health.llm_mode !== 'Unavailable' ? ` (${health.llm_model})` : ''}
               </span>
-            )}
+            ) : null}
           </div>
           <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
             {pipelineStages.map((st, i) => (
               <div 
                 key={i}
                 className={`p-2.5 rounded-lg border text-xs flex items-center space-x-2 ${
-                  st.done
+                  st.state === 'done'
                     ? 'bg-emerald-950/20 border-emerald-500/30 text-emerald-300'
-                    : isLoading
+                    : st.state === 'failed'
+                    ? 'bg-rose-950/20 border-rose-500/30 text-rose-300'
+                    : st.state === 'loading'
                     ? 'bg-indigo-950/20 border-indigo-500/30 text-indigo-300 animate-pulse'
                     : 'bg-slate-950/40 border-slate-800 text-slate-400'
                 }`}
               >
-                <div className={`w-2 h-2 rounded-full shrink-0 ${st.done ? 'bg-emerald-400' : isLoading ? 'bg-indigo-400' : 'bg-slate-600'}`} />
+                <div className={`w-2 h-2 rounded-full shrink-0 ${
+                  st.state === 'done'
+                    ? 'bg-emerald-400'
+                    : st.state === 'failed'
+                    ? 'bg-rose-400'
+                    : st.state === 'loading'
+                    ? 'bg-indigo-400'
+                    : 'bg-slate-600'
+                }`} />
                 <span className="truncate">{st.name}</span>
               </div>
             ))}
@@ -268,9 +299,13 @@ export default function QueryAssistant({
               <div className="bg-slate-900/80 px-4 py-2.5 border-b border-slate-800 flex items-center justify-between text-xs">
                 <div className="flex items-center space-x-2 text-slate-300 font-mono">
                   <Terminal className="w-3.5 h-3.5 text-indigo-400" />
-                  <span>PostgreSQL Generated Query</span>
-                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 text-[10px] border border-emerald-500/20">
-                    AST Validated
+                  <span>Generated SQL Query</span>
+                  <span className={`px-1.5 py-0.5 rounded text-[10px] border ${
+                    queryResult.execution_status === 'rejected'
+                      ? 'bg-rose-500/10 text-rose-400 border-rose-500/20'
+                      : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
+                  }`}>
+                    {queryResult.execution_status === 'rejected' ? 'AST Rejected' : 'AST Validated'}
                   </span>
                 </div>
                 <button

@@ -90,11 +90,20 @@ export default function VisualAnalytics({ queryResult }) {
 
   // Format chart data (top 20 points for readability)
   const chartData = useMemo(() => {
-    return rows.slice(0, 20).map((r) => ({
+    const mapped = rows.slice(0, 20).map((r) => ({
       ...r,
       [xAxisKey]: String(r[xAxisKey] ?? ''),
       [yAxisKey]: typeof r[yAxisKey] === 'number' ? r[yAxisKey] : parseFloat(r[yAxisKey]) || 0,
     }));
+
+    // Ensure time-series month/date axes plot chronologically left-to-right
+    const isTimeAxis =
+      xAxisKey &&
+      (xAxisKey.toLowerCase().includes('month') || xAxisKey.toLowerCase().includes('date'));
+    if (isTimeAxis && mapped.length > 1 && mapped.every((d) => /^\d{4}-\d{2}/.test(d[xAxisKey]))) {
+      mapped.sort((a, b) => a[xAxisKey].localeCompare(b[xAxisKey]));
+    }
+    return mapped;
   }, [rows, xAxisKey, yAxisKey]);
 
   if (!queryResult || queryResult.execution_status !== 'success' || rows.length === 0) {
@@ -113,6 +122,15 @@ export default function VisualAnalytics({ queryResult }) {
 
   return (
     <div className="space-y-4 max-w-7xl mx-auto">
+      {/* Active Query Context Banner */}
+      <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-900/70 border border-slate-800 rounded-xl px-4 py-2.5 text-xs">
+        <div className="flex items-center space-x-2 text-slate-300 truncate">
+          <span className="text-indigo-400 font-semibold uppercase tracking-wider shrink-0">Active Query:</span>
+          <span className="text-white font-medium truncate">"{queryResult.question}"</span>
+        </div>
+        <span className="text-slate-400 font-mono shrink-0">{rows.length} data point(s)</span>
+      </div>
+
       {/* Controls Bar */}
       <div className="flex flex-wrap items-center justify-between gap-4 bg-slate-900 border border-slate-800 rounded-xl p-4">
         {/* Chart Type Selector */}

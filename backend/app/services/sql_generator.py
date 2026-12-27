@@ -6,7 +6,7 @@ from backend.app.schemas.query import QueryResult, ValidationResult
 from backend.app.services.schema_service import SchemaService
 from backend.app.services.sql_validator import SQLValidator
 from backend.app.services.query_executor import QueryExecutor
-from backend.app.services.llm_service import LLMService
+from backend.app.services.llm_service import LLMService, LLMServiceError
 from backend.app.services.result_explainer import ResultExplainer
 from backend.app.models.history import QueryHistory
 from backend.app.core.config import settings
@@ -46,7 +46,22 @@ class SQLGenerationPipeline:
         schema_context = self.schema_service.get_prompt_schema_context()
 
         # Step 2: LLM SQL Generation
-        llm_gen = self.llm_service.generate_sql(question, schema_context)
+        try:
+            llm_gen = self.llm_service.generate_sql(question, schema_context)
+        except LLMServiceError as e:
+            logger.error(f"LLM SQL generation failed [{query_id}]: {e.error_type} - {e.message}")
+            res = QueryResult(
+                query_id=query_id,
+                question=question,
+                generated_sql=None,
+                execution_status="error",
+                error_message=f"LLM Service Error ({e.error_type}): {e.message}",
+                correction_attempts=0,
+                is_mock=self.llm_service.is_mock
+            )
+            self._save_history(db_session, res)
+            return res
+
         is_mock = llm_gen.get("is_mock", False)
 
         # Handle ambiguity / clarification needed
@@ -83,14 +98,28 @@ class SQLGenerationPipeline:
                     break
 
                 correction_attempts += 1
-                correction_resp = self.llm_service.correct_sql(
-                    question=question,
-                    schema_context=schema_context,
-                    failed_sql=current_sql,
-                    error_message=validation_result.error or "Validation failed",
-                    attempt_number=correction_attempts
-                )
-                current_sql = correction_resp.get("sql", current_sql)
+                try:
+                    correction_resp = self.llm_service.correct_sql(
+                        question=question,
+                        schema_context=schema_context,
+                        failed_sql=current_sql,
+                        error_message=validation_result.error or "Validation failed",
+                        attempt_number=correction_attempts
+                    )
+                except LLMServiceError as e:
+                    logger.error(f"LLM SQL correction failed [{query_id}]: {e.error_type} - {e.message}")
+                    res = QueryResult(
+                        query_id=query_id,
+                        question=question,
+                        generated_sql=current_sql,
+                        execution_status="error",
+                        error_message=f"LLM Service Error ({e.error_type}): {e.message}",
+                        correction_attempts=correction_attempts,
+                        is_mock=is_mock
+                    )
+                    self._save_history(db_session, res)
+                    return res
+                current_sql = correction_resp.get("sql") or current_sql
                 continue
 
             # SQL passed validation! Now execute safely
@@ -112,14 +141,28 @@ class SQLGenerationPipeline:
                 break
 
             correction_attempts += 1
-            correction_resp = self.llm_service.correct_sql(
-                question=question,
-                schema_context=schema_context,
-                failed_sql=current_sql,
-                error_message=db_error,
-                attempt_number=correction_attempts
-            )
-            current_sql = correction_resp.get("sql", current_sql)
+            try:
+                correction_resp = self.llm_service.correct_sql(
+                    question=question,
+                    schema_context=schema_context,
+                    failed_sql=current_sql,
+                    error_message=db_error,
+                    attempt_number=correction_attempts
+                )
+            except LLMServiceError as e:
+                logger.error(f"LLM SQL correction failed [{query_id}]: {e.error_type} - {e.message}")
+                res = QueryResult(
+                    query_id=query_id,
+                    question=question,
+                    generated_sql=current_sql,
+                    execution_status="error",
+                    error_message=f"LLM Service Error ({e.error_type}): {e.message}",
+                    correction_attempts=correction_attempts,
+                    is_mock=is_mock
+                )
+                self._save_history(db_session, res)
+                return res
+            current_sql = correction_resp.get("sql") or current_sql
 
         # Evaluate final outcome
         if validation_result and not validation_result.is_valid:
@@ -157,14 +200,32 @@ class SQLGenerationPipeline:
         row_count = exec_result.get("row_count", 0)
         execution_time_ms = exec_result.get("execution_time_ms", 0.0)
 
-        nl_explanation = self.result_explainer.explain(
-            question=question,
-            sql=current_sql,
-            columns=columns,
-            rows=rows,
-            row_count=row_count,
-            execution_time_ms=execution_time_ms
-        )
+        try:
+            nl_explanation = self.result_explainer.explain(
+                question=question,
+                sql=current_sql,
+                columns=columns,
+                rows=rows,
+                row_count=row_count,
+                execution_time_ms=execution_time_ms
+            )
+        except LLMServiceError as e:
+            logger.error(f"LLM result explanation failed [{query_id}]: {e.error_type} - {e.message}")
+            res = QueryResult(
+                query_id=query_id,
+                question=question,
+                generated_sql=current_sql,
+                execution_status="error",
+                execution_time_ms=execution_time_ms,
+                columns=columns,
+                rows=rows,
+                row_count=row_count,
+                error_message=f"LLM Service Error ({e.error_type}): {e.message}",
+                correction_attempts=correction_attempts,
+                is_mock=is_mock
+            )
+            self._save_history(db_session, res)
+            return res
 
         res = QueryResult(
             query_id=query_id,

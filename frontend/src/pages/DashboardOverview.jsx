@@ -52,7 +52,12 @@ const FEATURED_PROMPTS = [
   },
 ];
 
-export default function DashboardOverview({ onSelectPrompt, onNavigateTab, history = [] }) {
+export default function DashboardOverview({ onSelectPrompt, onNavigateTab, history = [], schema = null }) {
+  const getTableCount = (name) => {
+    const t = schema?.tables?.find((tbl) => tbl.name === name);
+    return t ? t.row_count : '—';
+  };
+  const tableCount = schema?.tables?.length ?? '—';
   return (
     <div className="space-y-8 max-w-7xl mx-auto">
       {/* Welcome Hero Banner */}
@@ -67,7 +72,7 @@ export default function DashboardOverview({ onSelectPrompt, onNavigateTab, histo
             Transform Natural Language into Validated, Safe SQL Queries
           </h1>
           <p className="text-sm sm:text-base text-slate-300 leading-relaxed">
-            DataPilot connects to structured e-commerce databases, inspects dynamic schemas, generates PostgreSQL queries via LLM, enforces SQLGlot AST validation, and delivers natural language business insights.
+            DataPilot connects to structured e-commerce databases, inspects dynamic schemas, generates validated SQL queries via LLM, enforces SQLGlot AST security, and delivers grounded natural-language insights.
           </p>
           <div className="pt-2 flex flex-wrap items-center gap-3">
             <button
@@ -92,14 +97,14 @@ export default function DashboardOverview({ onSelectPrompt, onNavigateTab, histo
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-3 shadow-md">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Total Sales</span>
+            <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Database Tables</span>
             <div className="p-2 rounded-lg bg-emerald-500/10 text-emerald-400">
-              <DollarSign className="w-4 h-4" />
+              <Database className="w-4 h-4" />
             </div>
           </div>
           <div>
-            <div className="text-2xl font-bold text-white font-mono">$102,480+</div>
-            <p className="text-xs text-slate-400 mt-0.5">Aggregated across 120 orders</p>
+            <div className="text-2xl font-bold text-white font-mono">{tableCount} Tables</div>
+            <p className="text-xs text-slate-400 mt-0.5">Live schema metadata</p>
           </div>
         </div>
 
@@ -111,8 +116,8 @@ export default function DashboardOverview({ onSelectPrompt, onNavigateTab, histo
             </div>
           </div>
           <div>
-            <div className="text-2xl font-bold text-white font-mono">120 Orders</div>
-            <p className="text-xs text-slate-400 mt-0.5">Across 14 months of history</p>
+            <div className="text-2xl font-bold text-white font-mono">{getTableCount('orders')} Orders</div>
+            <p className="text-xs text-slate-400 mt-0.5">In connected database</p>
           </div>
         </div>
 
@@ -124,8 +129,8 @@ export default function DashboardOverview({ onSelectPrompt, onNavigateTab, histo
             </div>
           </div>
           <div>
-            <div className="text-2xl font-bold text-white font-mono">30 Customers</div>
-            <p className="text-xs text-slate-400 mt-0.5">5 major geographic regions</p>
+            <div className="text-2xl font-bold text-white font-mono">{getTableCount('customers')} Customers</div>
+            <p className="text-xs text-slate-400 mt-0.5">Registered accounts</p>
           </div>
         </div>
 
@@ -137,8 +142,8 @@ export default function DashboardOverview({ onSelectPrompt, onNavigateTab, histo
             </div>
           </div>
           <div>
-            <div className="text-2xl font-bold text-white font-mono">27 Products</div>
-            <p className="text-xs text-slate-400 mt-0.5">7 core e-commerce categories</p>
+            <div className="text-2xl font-bold text-white font-mono">{getTableCount('products')} Products</div>
+            <p className="text-xs text-slate-400 mt-0.5">{getTableCount('categories')} categories</p>
           </div>
         </div>
       </div>
