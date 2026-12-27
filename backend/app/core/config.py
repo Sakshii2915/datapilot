@@ -1,3 +1,4 @@
+import os
 from typing import List, Union
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -37,7 +38,9 @@ class Settings(BaseSettings):
     OPENAI_MAX_RETRIES: int = 1
 
     # Database Configuration
-    DATABASE_URL: str = "sqlite:///./datapilot.db"
+    DATABASE_URL: str = (
+        "sqlite:////tmp/datapilot.db" if os.environ.get("VERCEL") else "sqlite:///./datapilot.db"
+    )
     READONLY_DATABASE_URL: str = ""
 
     # Query Safety & Resource Limits
