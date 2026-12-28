@@ -103,7 +103,7 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
+    <div className="min-h-screen bg-[#FAF9F6] text-stone-900 flex flex-col">
       {/* Top Navigation */}
       <Navbar
         health={health}
@@ -121,7 +121,7 @@ export default function App() {
         />
 
         {/* Viewport Content */}
-        <main className="flex-1 overflow-y-auto p-6 md:p-8 bg-slate-950">
+        <main className="flex-1 overflow-y-auto p-6 md:p-10 bg-[#FAF9F6]">
           {activeTab === 'dashboard' && (
             <DashboardOverview
               onSelectPrompt={handleSubmitQuery}
